@@ -1,0 +1,438 @@
+---
+title: "SARModel"
+author: "G4"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+```
+
+# 1. Load Libraries
+
+```{r}
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(spdep)
+library(spatialreg)
+library(car)
+library(tmap)
+library(stringr)
+library(tibble)
+library(performance)
+```
+
+#Core Geospatial & Data Handling sf: Fundamental for reading, writing, and manipulating vector-based +spatial data (e.g., shapefiles) using the Simple Features standard.
+
+dplyr: Essential for data manipulation (filtering, grouping, summarizing) to align survey data with geographic boundaries.
+
+#Mapping & Visualization ggplot2: Creates high-quality static thematic maps (e.g., choropleths) to visualize spatial patterns.
+
+tmap: Specialized for thematic mapping (static/interactive); complements ggplot2 workflows.
+
+#Spatial Analysis & Modeling spdep: Performs spatial dependence analysis (neighbor lists, spatial weights) and tests (e.g., Moran’s I for autocorrelation).
+
+spatialreg: Fits advanced spatial regression models (SAR, SEM) to account for spatial dependencies.
+
+#Model Diagnostics & Utilities car: Checks multicollinearity (VIF) in regression models.
+
+performance: Evaluates model fit/diagnostics (though not explicitly used here).
+
+#Data Cleaning & Presentation stringr: Standardizes text (e.g., converting case, substring matching) for consistent geographic name matching.
+
+tibble: Enhances data frames for cleaner output (e.g., model comparison tables).
+
+Key Workflow Data Prep: Use sf + dplyr to merge spatial and survey data.
+
+#Mapping: Visualize with ggplot2/tmap.
+
+Spatial Analysis: Test autocorrelation (spdep) and fit models (spatialreg).
+
+Validation: Check assumptions (car, performance).
+
+# 2. Load & Prepare Shapefile
+
+```{r}
+zip_path <- "C:/Users/hadul/OneDrive/Desktop/Java/R documents/gadm41_KEN_shp.zip"
+shp_extract_dir <- "C:/Users/hadul/OneDrive/Desktop/Java/R documents/gadm41_KEN_shp_unzipped"
+if (!dir.exists(shp_extract_dir)) unzip(zip_path, exdir = shp_extract_dir)
+
+kenya_sf <- st_read(dsn = shp_extract_dir, layer = "gadm41_KEN_2") %>%
+  st_transform(32737) %>%
+  mutate(ADM2_EN = toupper(NAME_2)) %>%
+  filter(NAME_1 == "Nairobi")
+```
+
+zip_path: Location of compressed shapefile. shp_extract_dir: Directory where contents will be extracted. Checks if extraction directory exists. If not, unzips the .zip file into that folder. st_read(...): Reads the GADM level 2 administrative units (sub-counties) of Kenya. st_transform(32737): Reprojects geometry to UTM Zone 37S (metric coordinates), crucial for accurate distance calculations. mutate(ADM2_EN = toupper(NAME_2)): Standardizes sub-county names to uppercase for consistency during merging. filter(NAME_1 == "Nairobi"): Extracts only Nairobi County (level 1 admin unit).
+
+# 3. Combine Dagoretti, Embakasi, and Makadara
+
+```{r}
+nairobi_merge <- kenya_sf %>%
+  filter(str_detect(ADM2_EN, "EMBAKASI|DAGORETTI|MAKADARA")) %>%
+  summarise(geometry = st_union(geometry)) %>%
+  mutate(ADM2_EN = "NAIROBI_AGGREGATED")
+
+kenya_sf <- kenya_sf %>%
+  filter(!str_detect(ADM2_EN, "EMBAKASI|DAGORETTI|MAKADARA")) %>%
+  bind_rows(nairobi_merge)
+```
+
+Filters out sub-counties whose names contain "Embakasi", "Dagoretti", or "Makadara". Uses st_union() to merge their polygon boundaries into one single geometry. Assigns new name: "NAIROBI_AGGREGATED". This aggregation simplifies complex urban areas with multiple small wards into one coherent region.
+
+Removes original fragmented sub-counties and replaces them with the merged version using bind_rows.
+
+Without this step: There would be inconsistency between shapefile regions and aggregated CSV data later.
+
+# 4. Load and Prepare CSV Data
+
+```{r}
+data <- read.csv("Combined_Data.csv", stringsAsFactors = FALSE)
+ordinal_map <- c("Very Low"=1, "Low"=2, "Medium"=3, "High"=4, "Very High"=5)
+
+data <- data %>%
+  mutate(
+    y = ordinal_map[y],
+    x_1 = ordinal_map[x_1],
+    x_2 = ordinal_map[x_2],
+    x_3 = ordinal_map[x_3],
+    ADM2_EN = toupper(ADM2_EN),
+    ADM2_EN = case_when(
+      str_detect(ADM2_EN, "EMBAKASI|DAGORETTI|MAKADARA") ~ "NAIROBI_AGGREGATED",
+      TRUE ~ ADM2_EN
+    )
+  ) %>%
+  rename(
+    Adoption = y,
+    ICTComp = x_1,
+    Trainedu = x_2,
+    Mdigtech = x_3,
+    Fininstmain = x_8,
+    Finbarrier = x_9
+  ) %>%
+  mutate(
+    Access = ordinal_map[y_11],
+    Openness = ordinal_map[y_12],
+    Coping = ordinal_map[y_13],
+    Newtech = ifelse(x_4 == "Yes", 1, 0),
+    Techemployees = as.numeric(x_5),
+    Moperate = case_when(x_6 == "Physical" ~ 1, x_6 == "Online" ~ 2, TRUE ~ 3),
+    Unnamed = as.numeric(x_7)
+  )
+```
+
+mutate(...) to recode categorical levels.
+
+This enables parametric modeling (linear models assume numeric inputs).
+
+# First mutate():
+
+Recodes y, x_1, x_2, x_3 from text ("Very High") → numbers (5). Converts ADM2_EN to uppercase to match shapefile. Aggregates same Nairobi sub-counties under "NAIROBI_AGGREGATED" using case_when.
+
+#rename(): Gives meaningful names to predictor variables:
+
+y → Adoption: Dependent variable (technology adoption level) Others become explanatory variables (ICT competence, training, digital tools usage, etc.)
+
+#Second mutate(): Adds more transformed variables: Access, Openness, Coping: Other ordinal outcomes (possibly alternative DVs) Newtech: Binary indicator (Yes=1, No=0) Techemployees: Number of tech staff (converted to numeric) Moperate: Mode of operation coded numerically (1=Physical, 2=Online, 3=Mixed?) Unnamed: Likely an ID or unused column; converted just in case.
+
+Importance: Ensures all variables are correctly typed and labeled before joining with spatial data.
+
+# 5. Aggregate and Merge Data
+
+```{r}
+admin_data <- data %>%
+  group_by(ADM2_EN) %>%
+  summarise(across(c(Adoption, ICTComp, Trainedu, Mdigtech, Fininstmain, Finbarrier, Access, Openness, Coping), mean, na.rm = TRUE))
+#Groups survey data by sub-county (ADM2_EN) and computes mean values for key variables.
+
+kenya_data <- kenya_sf %>%
+  left_join(admin_data, by = "ADM2_EN") %>%
+  filter(!is.na(Adoption))
+#Joins spatial polygons (kenya_sf) with aggregated statistics (admin_data) based on ADM2_EN.
+
+#Then removes any regions without valid Adoption data (i.e., no surveys reported).
+
+kenya_sp <- as_Spatial(kenya_data)
+# Converts sf object to old-style SpatialPolygonsDataFrame , required by some legacy spatial modeling functions (like those in spdep and spatialreg).
+```
+
+# 6. Label Centroids
+
+```{r}
+label_sf <- st_read(dsn = shp_extract_dir, layer = "gadm41_KEN_2") %>%
+  st_transform(32737) %>%
+  filter(NAME_1 == "Nairobi") %>%
+  mutate(ADM2_EN = toupper(NAME_2))
+
+label_map <- tibble(
+  ADM2_EN = c(
+    "EMBAKASI EAST", "EMBAKASI WEST", "EMBAKASI CENTRAL", "EMBAKASI NORTH", "EMBAKASI SOUTH",
+    "DAGORETTI NORTH", "DAGORETTI SOUTH", "MAKADARA", "KIBRA", "KAMUKUNJI", "STAREHE",
+    "LANGATA", "MATHARE", "ROYSAMBU", "KASARANI", "WESTLANDS", "RUARAKA"
+  ),
+  label_name = c(
+    rep("Embakasi", 5), rep("Dagoretti", 2), "Makadara", "Kibra", "Kamukunji", "Starehe",
+    "Langata", "Mathare", "Roysambu", "Kasarani", "Westlands", "Ruaraka"
+  )
+)
+
+label_shapes <- label_sf %>%
+  filter(ADM2_EN %in% label_map$ADM2_EN) %>%
+  left_join(label_map, by = "ADM2_EN") %>%
+  group_by(label_name) %>%
+  summarise(geometry = st_union(geometry), .groups = "drop") %>%
+  mutate(centroid = st_centroid(geometry)) %>%
+  mutate(X = st_coordinates(centroid)[, 1],
+         Y = st_coordinates(centroid)[, 2])
+```
+
+# 7. Function to Create Thematic Map
+
+```{r}
+plot_variable_map <- function(data, var_name, title) {
+  ggplot(data) +
+    geom_sf(aes(fill = .data[[var_name]]), color = "black", size = 0.3) +
+    scale_fill_gradient(low = "#ccece6", high = "#00441b", na.value = "grey80") +
+    geom_text(data = label_shapes, aes(x = X, y = Y, label = label_name),
+              size = 4.5, fontface = "bold", color = "black") +
+    labs(title = title, subtitle = "Darker shades indicate higher values", fill = var_name) +
+    theme_minimal()
+}
+```
+
+A reusable function to plot any continuous variable across Nairobi sub-counties.
+
+.data[[var_name]]: Safely references dynamic column names inside aes(). scale_fill_gradient: Blue-green gradient from light (low) to dark green (high). geom_text: Places clean labels at computed centroids. theme_minimal(): Clean appearance. Allows consistent styling across multiple maps.
+
+# 8. Generate Maps
+
+```{r}
+plot_variable_map(kenya_data, "Adoption", "Map of Adoption Levels")
+plot_variable_map(kenya_data, "Access", "Map of Access Levels")
+plot_variable_map(kenya_data, "Openness", "Map of Openness Levels")
+plot_variable_map(kenya_data, "Coping", "Map of Coping Capacity")
+```
+
+Calls the custom function to visualize:
+
+Technology adoption Financial access Openness to innovation Coping capacity These reveal spatial patterns — e.g., whether certain areas score higher/lower.
+
+# 9. Spatial Weights Matrix
+
+```{r}
+nb <- poly2nb(kenya_sp)
+lw <- nb2listw(nb, style = "W")
+```
+
+Constructs spatial neighbors and weights matrix :
+
+poly2nb(): Identifies adjacent polygons (shared border = neighbor).
+
+nb2listw(style = "W"): Converts neighbor list into row-standardized weight matrix (each row sums to 1).
+
+Used in spatial regression to model dependence between neighboring regions.
+
+Required for SAR/SEM models and Moran’s test.
+
+Omitting this → spatial models can’t run.
+
+# 10. OLS Model
+
+```{r}
+ols_model <- lm(Adoption ~ ICTComp + Trainedu + Mdigtech + Fininstmain + Finbarrier, data = kenya_data)
+summary(ols_model)
+vif(ols_model)
+moran.test(residuals(ols_model), lw)
+```
+
+R² = 0.9842, Adjusted R² = 0.9644 → Very high explained variance.
+
+Only ICTComp is statistically significant (p = 0.0232).
+
+Moran’s I on residuals:
+
+I = -0.327, p = 0.9301 → No significant spatial autocorrelation in residuals.
+
+AIC = -27.068
+
+Interpretation: The OLS model fits well (very high R²), but the residuals are not spatially autocorrelated, which suggests OLS may suffice. However, due to the small sample size (n = 10), diagnostics should be treated cautiously.
+
+# 11. SAR Model
+
+```{r}
+sar_model_y <- lagsarlm(Adoption ~ ICTComp + Trainedu + Mdigtech + Fininstmain + Finbarrier, data = kenya_sp, listw = lw)
+summary(sar_model)
+moran.test(residuals(sar_model), lw)
+```
+
+```{r}
+sar_model_y11 <- lagsarlm(Access ~ ICTComp + Trainedu + Mdigtech + Fininstmain + Finbarrier, data = kenya_sp, listw = lw)
+summary(sar_model)
+moran.test(residuals(sar_model), lw)
+```
+
+```{r}
+sar_model_y12 <- lagsarlm(Coping ~ ICTComp + Trainedu + Mdigtech + Fininstmain + Finbarrier, data = kenya_sp, listw = lw)
+summary(sar_model)
+moran.test(residuals(sar_model), lw)
+```
+
+Key results: Rho (spatial lag coefficient) = -0.45977, p = 0.1175 → Not statistically significant.
+
+ICTComp (p = 0.0019) and Fininstmain (p = 0.0219) are significant predictors.
+
+Moran’s I on residuals: I = -0.313, p = 0.906 → No significant residual autocorrelation.
+
+LM test for residual autocorrelation: p = 0.076 → Mild evidence of spatial autocorrelation not captured.
+
+Interpretation: SAR does not improve model fit or remove residual spatial autocorrelation better than OLS. The spatial lag term (Rho) is also not significant.
+
+# 12. SEM Model
+
+```{r}
+sem_model <- errorsarlm(Adoption ~ ICTComp + Trainedu + Mdigtech + Fininstmain + Finbarrier, data = kenya_sp, listw = lw)
+summary(sem_model)
+moran.test(residuals(sem_model), lw)
+```
+
+Key results: Lambda (spatial error term) = -1.538, highly significant (p \< 2.22e-16)
+
+ICTComp (p \< 0.00001) and Mdigtech (p = 0.072) are relatively strong predictors.
+
+Moran’s I on residuals: I = -0.0718, p = 0.38 → No spatial autocorrelation remains.
+
+AIC = -35.004 → Lowest AIC (best fit) of all models.
+
+Log-likelihood and Residual variance both better than OLS and SAR.
+
+Interpretation: SEM captures unobserved spatial error dependence very effectively, leaving clean residuals. Lambda is highly significant, confirming that spatial error structure matters.
+
+Choose SEM because:
+
+It significantly improves fit (lowest AIC, best likelihood).
+
+It accounts for spatial autocorrelation in the errors, confirmed by highly significant lambda.
+
+It has clean residuals, confirmed by Moran's I test.
+
+# 13. Model Comparison Table
+
+```{r}
+comparison_table <- tibble(
+  Model = c("OLS", "SAR_y","SAR_y11","SAR_y12", "SEM"),
+  AIC = c(AIC(ols_model), AIC(sar_model), AIC(sar_model_y), AIC(sar_model_y11), AIC(sar_model_y12)),
+  LogLik = c(logLik(ols_model)[1], logLik(sar_model_y)[1],logLik(sar_model_y11)[1],logLik(sar_model_y12)[1], logLik(sem_model)[1][1])
+)
+print(comparison_table)
+```
+
+Compares models using:
+
+AIC (Akaike Information Criterion) : Lower = better fit adjusted for complexity. Log-Likelihood : Higher = better fit. Helps select best-performing model.
+
+SAR/SEM typically have lower AIC than OLS if spatial effects exist.
+
+Not doing this → hard to objectively choose between models.
+
+# 14. Additional Diagnostics
+
+```{r}
+library(ggplot2)
+library(tibble)
+
+# Data
+model_comp <- tibble(
+  Model = c("OLS", "SAR", "SEM"),
+  AIC = c(-27.068, -26.776, -35.004),
+  LogLik = c(20.534, 21.388, 25.502)
+)
+
+# Plot AIC
+ggplot(model_comp, aes(x = Model, y = AIC, fill = Model)) +
+  geom_col() +
+  geom_text(aes(label = round(AIC, 2)), vjust = -0.5) +
+  labs(title = "AIC Comparison Across Models", y = "AIC") +
+  theme_minimal()
+
+# Plot LogLik
+ggplot(model_comp, aes(x = Model, y = LogLik, fill = Model)) +
+  geom_col() +
+  geom_text(aes(label = round(LogLik, 2)), vjust = -0.5) +
+  labs(title = "Log-Likelihood Comparison Across Models", y = "Log-Likelihood") +
+  theme_minimal()
+
+```
+
+SEM (Spatial Error Model) has:
+
+The lowest AIC → best trade-off between fit and complexity.
+
+The highest log-likelihood → it explains the observed data best.
+
+In earlier output, it also had a significant lambda (p \< 0.01), indicating meaningful spatial error dependence.
+
+The residual Moran’s I test was not significant, indicating spatial autocorrelation in the residuals has been effectively addressed.
+
+Conclusion: The Spatial Error Model (SEM) is the best choice among the three based on both AIC and log-likelihood, as well as the statistical significance of spatial error dependence.
+
+# 15. Monte Carlo Simulation for Moran's I
+
+```{r}
+library(spdep)
+
+
+# 1. Monte Carlo for OLS
+
+ols_resid <- residuals(ols_model)
+mc_ols <- moran.mc(ols_resid, lw, nsim = 999)
+plot(mc_ols, main = "Monte Carlo Moran's I for OLS Residuals")
+print(mc_ols)
+
+
+# 2. Monte Carlo for SAR
+
+sar_resid <- residuals(sar_model)
+mc_sar <- moran.mc(sar_resid, lw, nsim = 999)
+plot(mc_sar, main = "Monte Carlo Moran's I for SAR Residuals")
+print(mc_sar)
+
+
+# 3. Monte Carlo for SEM
+
+sem_resid <- residuals(sem_model)
+mc_sem <- moran.mc(sem_resid, lw, nsim = 999)
+plot(mc_sem, main = "Monte Carlo Moran's I for SEM Residuals")
+print(mc_sem)
+
+```
+
+For OLS, it tells you whether spatial autocorrelation is present in the raw residuals (a problem).
+
+For SAR/SEM, it checks whether your model has successfully removed spatial autocorrelation (a diagnostic check).
+
+1.  OLS Residuals Moran’s I: -0.328
+
+p-value: 0.952
+
+Interpretation: There is significant negative spatial autocorrelation in the OLS residuals. The high p-value under the "greater" alternative means the observed Moran's I is much lower (more negative) than most of the simulated values. This violates OLS assumptions — residuals are not independent.
+
+2.  SAR Residuals Moran’s I: -0.313
+
+p-value: 0.93
+
+Interpretation: Like OLS, the SAR residuals still show negative spatial autocorrelation. The SAR model did not fully eliminate spatial dependence. It's better than OLS but still problematic.
+
+3.  SEM Residuals Moran’s I: -0.072
+
+p-value: 0.377
+
+Interpretation: The Moran's I is much closer to 0, and the p-value is not significant. This suggests no spatial autocorrelation remains in the residuals. The SEM model is the best at correcting for spatial dependence in your case.
+
+```{r}
+
+```
