@@ -294,7 +294,7 @@ Potential enhancements include:
 
 ## Authors
 
-**G4**
+**Andy Emmanuel Hadulo**
 
 ---
 
